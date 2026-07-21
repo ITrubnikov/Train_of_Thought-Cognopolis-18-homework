@@ -1,0 +1,127 @@
+# MCP-сервер поверх ЖИВОГО игрового API Cognopolis (https://kindomklaster.com) —
+# «обёртка над игровым API» для always-on лесоруба из модуля 18.
+#
+# Контракт tools — дословно лесоруб из 11.5/14.5 (move / gather / get_map / get_character),
+# но за ними не мок-лес, а настоящий житель поселения. Одно добавление против 14.5 —
+# tool get_goal: он читает ПОРУЧЕНИЕ жителя из ратуши (Town Hall), чтобы OpenClaw-агент
+# сам брал задачу в работу, а не получал её текстом. Под-токен жителя сервер берёт из
+# окружения COGNOPOLIS_TOKEN — клиент (OpenClaw) передаёт его при запуске подпроцесса
+# (stdio), в сам протокол токен не попадает.
+#
+# Запуск: python cognopolis_mcp_server.py
+# Токен: скопируйте .env-example в .env и впишите COGNOPOLIS_TOKEN — либо передайте
+# переменной окружения (настоящее окружение важнее .env).
+import os
+from pathlib import Path
+from typing import Literal
+
+import requests
+from fastmcp import FastMCP
+
+
+def _load_dotenv() -> None:
+    """Подхватить .env рядом с файлом (шаблон — .env-example). Настоящие переменные
+    окружения ВАЖНЕЕ: .env заполняет только пропуски — так клиент (ноутбук, Claude
+    Code) может передать токен через env подпроцесса, не трогая файл."""
+    env_file = Path(__file__).with_name(".env")
+    if not env_file.exists():
+        return
+    for line in env_file.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+
+
+_load_dotenv()
+
+BASE_URL = os.environ.get("COGNOPOLIS_BASE_URL", "https://kindomklaster.com").rstrip("/")
+TOKEN = os.environ.get("COGNOPOLIS_TOKEN", "")
+
+mcp = FastMCP("cognopolis")
+
+
+def _request(method: str, path: str, json: dict | None = None, auth: bool = False) -> dict:
+    """Один HTTP-вызов живого API. Ошибку сервера возвращаем как {error: {code, message}} —
+    та же обучающая пара, что в 11.5: по code агент ветвится, по message чинит план."""
+    headers = {"Authorization": f"Bearer {TOKEN}"} if auth else {}
+    try:
+        r = requests.request(method, BASE_URL + path, json=json, headers=headers, timeout=15)
+    except requests.RequestException as exc:
+        return {"error": {"code": "transport_error", "message": str(exc)}}
+    if r.status_code >= 400:
+        try:
+            err = r.json().get("error", {})
+        except Exception:
+            err = {}
+        return {"error": {"code": err.get("code", "http_error"),
+                          "message": err.get("message", r.text[:200])}}
+    return r.json()
+
+
+@mcp.tool
+def move(direction: Literal["north", "south", "east", "west"]) -> dict:
+    """Шагнуть жителем на одну клетку в сторону direction. Возврат на дом (0, 0)
+    сам разгружает рюкзак на склад (авто-банк) — отдельного deposit в живом мире нет.
+    Ответ — конверт {result, cooldown, character}; нарушение правила — {error: {code, message}}."""
+    return _request("POST", f"/actions/move/{direction}", json={}, auth=True)
+
+
+@mcp.tool
+def gather(resource: Literal["wood", "stone"] | None = None) -> dict:
+    """Добыть ресурс с клетки, на которой стоит житель (дерево -> wood, камень -> stone).
+    Без resource берёт то, что есть на клетке; с resource — только ожидаемое."""
+    return _request("POST", "/actions/gather", json={"resource": resource}, auth=True)
+
+
+@mcp.tool
+def get_character() -> dict:
+    """Показать своего жителя: позиция, hp, рюкзак, склад и казна поселения.
+    Чтение, мир не меняет; кулдаун не ставит."""
+    return _request("GET", "/character", auth=True)
+
+
+@mcp.tool
+def get_goal() -> dict:
+    """Прочитать ПОРУЧЕНИЕ жителя из ратуши (Town Hall) — что игрок дал ему в работу.
+    Возвращает нормализованную задачу {source, type, resource, target, flavor} либо
+    {"goal": null}, если ни личного поручения, ни цели поселения нет. Чтение, мир не меняет.
+
+    Сначала смотрит личный слот-поручение (GET /assignment — «взять в работу»), затем,
+    если он пуст, доску целей поселения (GET /settlement/goals) и берёт первую цель.
+    Этот агент умеет только один тип — gather дерева (resource="wood"): по target агент
+    считает, сколько дерева нужно набрать на складе поселения."""
+    board_meta = {}
+    a = _request("GET", "/assignment", auth=True)
+    if "error" not in a and a.get("assignment"):
+        g = a["assignment"]
+        return {"source": "assignment", "type": g.get("type"), "resource": g.get("resource"),
+                "target": g.get("target"), "flavor": g.get("flavor")}
+    if "error" in a:
+        board_meta = {"note": a["error"]}
+    board = _request("GET", "/settlement/goals", auth=True)
+    if "error" not in board:
+        for g in board.get("goals", []):
+            return {"source": "board", "type": g.get("type"), "resource": g.get("resource"),
+                    "target": g.get("target"), "flavor": g.get("flavor")}
+        return {"goal": None, "note": "доска целей поселения пуста"}
+    return {"goal": None, **board_meta}
+
+
+@mcp.tool
+def get_map() -> dict:
+    """Карта поселения: тайлы (home, tree, rock, ...) и живые враги. Чтение, мир не меняет.
+    Дубль ресурса cognopolis://map как tool — осознанный трейд-офф из лекции: часть агентных
+    клиентов (включая ToolCollection.from_mcp) умеет подтягивать только tools."""
+    return _request("GET", "/map")
+
+
+@mcp.resource("cognopolis://map")
+def map_resource() -> dict:
+    """Та же карта поселения, но правильным примитивом — resource: данные на чтение со своим URI."""
+    return _request("GET", "/map")
+
+
+if __name__ == "__main__":
+    mcp.run()  # stdio: клиент запускает этот файл подпроцессом и передаёт COGNOPOLIS_TOKEN в env

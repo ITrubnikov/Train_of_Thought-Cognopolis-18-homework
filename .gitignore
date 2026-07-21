@@ -1,0 +1,9 @@
+# Под-токен жителя не должен попадать в git — только в локальный .env
+.env
+mcp-server/.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/

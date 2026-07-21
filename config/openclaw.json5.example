@@ -1,0 +1,34 @@
+// Фрагмент конфига OpenClaw (~/.openclaw/openclaw.json, формат JSON5) для
+// always-on лесоруба. НЕ заменяйте им весь конфиг — онбординг создаёт полный
+// файл сам; берите отсюда только ключи mcp.servers и heartbeat (или задавайте
+// их через `openclaw config set`). Пути и токен — свои.
+{
+  // 1. Подключаем MCP-сервер лесоруба. OpenClaw поднимет его stdio-подпроцессом
+  //    и заберёт каталог инструментов (get_goal / get_character / get_map / move /
+  //    gather). Под-токен уходит серверу через env — в протокол MCP он не попадает.
+  mcp: {
+    servers: {
+      cognopolis: {
+        // ВАЖНО: интерпретатор из .venv, а не голый "python". Демон поднимает сервер
+        // подпроцессом вне вашего активированного шелла — голый python возьмёт системный
+        // (без fastmcp/requests) и сервер не стартует. Пути и токен — абсолютные, свои.
+        command: "/ПУТЬ/К/Train_of_Thought-Cognopolis-18-homework/mcp-server/.venv/bin/python",
+        args: ["/ПУТЬ/К/Train_of_Thought-Cognopolis-18-homework/mcp-server/cognopolis_mcp_server.py"],
+        env: {
+          COGNOPOLIS_TOKEN: "под-токен-вашего-жителя",
+          // COGNOPOLIS_BASE_URL: "http://localhost:8000",  // если играете на локальном движке
+        },
+      },
+    },
+  },
+
+  agents: {
+    defaults: {
+      // 2. Пульс двигает лесоруба: на каждом тике агент читает поручение из ратуши
+      //    (skill cognopolis-woodcutter) и добирает склад до target. Пустой склад
+      //    добран или поручения нет — тик отвечает HEARTBEAT_OK и ничего не тратит зря.
+      //    Ставьте короткий интервал только на время работы; закончили — "0m".
+      heartbeat: { every: "1m", isolatedSession: false },
+    },
+  },
+}
