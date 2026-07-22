@@ -1,0 +1,110 @@
+// Рабочий конфиг OpenClaw для Docker-пути (см. README → «Запуск в Docker»).
+// В отличие от config/openclaw.json5.example (фрагмент для нативного openclaw),
+// этот файл применяется ЦЕЛИКОМ:
+//   docker cp config/openclaw.docker.json5.example openclaw:/tmp/cfg.json5
+//   docker exec openclaw openclaw config patch --file /tmp/cfg.json5
+//   docker restart openclaw
+// Пути к MCP-серверу — контейнерные (образ из docker/Dockerfile запекает его в /opt).
+// Токены/ключи — свои; в git НЕ коммитить (здесь только плейсхолдеры).
+{
+  // --- Gateway ---------------------------------------------------------------
+  // В Docker gateway ДОЛЖЕН слушать 0.0.0.0 внутри контейнера, иначе
+  // опубликованный порт его не увидит. Наружу публикуем только на loopback хоста
+  // (-p 127.0.0.1:18789:18789) — правило «не выставлять порт в интернет» соблюдено.
+  // Токен gateway отдаём через env OPENCLAW_GATEWAY_TOKEN (в файл не пишем).
+  gateway: {
+    mode: "local",
+    port: 18789,
+    bind: "custom",
+    customBindHost: "0.0.0.0", // для нативного (не Docker) запуска ставьте bind: "loopback"
+    auth: { mode: "token" },
+  },
+
+  // --- Модель (мозг) ---------------------------------------------------------
+  // Два провайдера на выбор. Оставьте нужный и укажите его в agents.defaults.model.
+  models: {
+    mode: "merge",
+    providers: {
+      // (1) ЛОКАЛЬНАЯ модель через LM Studio на хосте. Из контейнера хост виден как
+      //     host.docker.internal (запускайте контейнер с
+      //     --add-host host.docker.internal:host-gateway). LM Studio отвечает по
+      //     OpenAI /v1/chat/completions → api: "openai-completions".
+      lmstudio: {
+        baseUrl: "http://host.docker.internal:1234/v1",
+        apiKey: "lmstudio",
+        api: "openai-completions",
+        timeoutSeconds: 900, // локалка медленная на префилле большого контекста
+        models: [{
+          id: "qwen2.5-7b-instruct-1m", // ← id ровно как в LM Studio (curl :1234/v1/models)
+          name: "Qwen2.5-7B (LM Studio, local)",
+          reasoning: false,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 131072, // ЗАВЫШЕНО осознанно: держит порог авто-компакции выше
+          maxTokens: 4096,       // любого хода → обходит баг компакции в OpenClaw 2026.6.x
+        }],
+      },
+      // (2) ОБЛАЧНАЯ OpenAI-совместимая модель (пример — MiniMax-M3). Сильнее локалки
+      //     на навигации; без idle-timeout. Ключ в git НЕ коммитить.
+      minimax: {
+        baseUrl: "https://api.minimax.io/v1",
+        apiKey: "<ВАШ_КЛЮЧ>", // напр. MiniMax; подставьте свой
+        api: "openai-completions",
+        timeoutSeconds: 300,
+        models: [{
+          id: "MiniMax-M3",
+          name: "MiniMax-M3 (cloud)",
+          reasoning: true,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 200000,
+          maxTokens: 8192,
+        }],
+      },
+    },
+  },
+
+  agents: {
+    defaults: {
+      // Дефолтная модель = "провайдер/id". Слабая локалка (напр. 4B) блуждает на
+      // навигации 7×7 (скилл предупреждает) — если агент теряется, берите модель
+      // посильнее или облако.
+      model: { primary: "minimax/MiniMax-M3" }, // или "lmstudio/qwen2.5-7b-instruct-1m"
+      timeoutSeconds: 5400,
+
+      // --- Пульс (always-on) — суть модуля 18 --------------------------------
+      // every > 0 → агент сам каждый тик читает поручение из ратуши (get_goal) и
+      // добирает склад; на добранной цели отвечает HEARTBEAT_OK. Держите включённым
+      // ТОЛЬКО на время работы (пингует модель каждую минуту), потом верните "0m".
+      heartbeat: {
+        every: "0m", // поставьте "1m", чтобы включить always-on
+        timeoutSeconds: 600,
+        prompt: "Возьми поручение жителя из ратуши инструментом get_goal и поработай лесорубом по скиллу cognopolis-woodcutter: доведи склад до target по дереву (wood), возвращаясь на (0,0) для авто-банка. Если поручения gather/wood нет или stored.wood >= target — ответь строго HEARTBEAT_OK.",
+      },
+    },
+  },
+
+  // --- Инструменты (tools) через MCP ----------------------------------------
+  // OpenClaw поднимает MCP-сервер лесоруба stdio-подпроцессом и забирает 5
+  // инструментов: get_goal / get_character / get_map / move / gather.
+  // ВАЖНО: под-токен кладём в env ЗДЕСЬ — подпроцесс НЕ наследует env контейнера.
+  mcp: {
+    servers: {
+      cognopolis: {
+        enabled: true,
+        command: "/opt/cognopolis-mcp/.venv/bin/python", // путь в образе (docker/Dockerfile)
+        args: ["/opt/cognopolis-mcp/cognopolis_mcp_server.py"],
+        env: {
+          COGNOPOLIS_TOKEN: "<ПОД-ТОКЕН-ЖИТЕЛЯ>", // экран «Жители» в игре; НЕ коммитить
+          COGNOPOLIS_BASE_URL: "https://kindomklaster.com",
+        },
+      },
+    },
+  },
+
+  // --- Плагины ---------------------------------------------------------------
+  // Отключаем тяжёлые встроенные плагины (browser/canvas/phone/voice/…): слабой
+  // локальной модели меньше «шума» в промпте и короче контекст (быстрее префилл).
+  // MCP-инструменты это НЕ затрагивает — они отдельно, в mcp.servers.
+  plugins: { enabled: false },
+}

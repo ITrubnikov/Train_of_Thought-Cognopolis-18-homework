@@ -99,6 +99,61 @@ curl -X PUT https://kindomklaster.com/characters/<CHAR_ID>/assignment \
 
 Закончив, верните пульс в «0m», чтобы агент не работал вхолостую.
 
+## Запуск в Docker (альтернатива нативному `openclaw`)
+
+Тот же лесоруб, но OpenClaw и MCP-сервер живут в одном контейнере — удобно, если не
+хочется ставить `openclaw`/Node на хост. Локальная модель не обязательна: можно взять
+облачную OpenAI-совместимую (пример — MiniMax).
+
+1. **Собрать образ** (контекст — корень репо, чтобы попал `mcp-server/`):
+   ```bash
+   docker build -f docker/Dockerfile -t openclaw-woodcutter:local .
+   ```
+2. **Запустить gateway** (порт только на loopback хоста; токен gateway — через env):
+   ```bash
+   docker run -d --name openclaw --restart unless-stopped \
+     -p 127.0.0.1:18789:18789 \
+     -v "$HOME/.openclaw:/home/node/.openclaw" \
+     --add-host host.docker.internal:host-gateway \
+     -e OPENCLAW_GATEWAY_TOKEN="$(openssl rand -hex 24)" \
+     -e OPENCLAW_ALLOW_INSECURE_PRIVATE_WS=1 \
+     openclaw-woodcutter:local
+   ```
+   (`OPENCLAW_ALLOW_INSECURE_PRIVATE_WS=1` нужен, т.к. gateway внутри слушает
+   `0.0.0.0`, а наружу открыт только на `127.0.0.1` — это безопасно.)
+3. **Применить конфиг** (провайдеры, дефолт-модель, MCP-инструменты, плагины, пульс).
+   Отредактируйте [`config/openclaw.docker.json5.example`](config/openclaw.docker.json5.example)
+   — выберите модель, впишите под-токен, для облака ключ — затем:
+   ```bash
+   docker cp config/openclaw.docker.json5.example openclaw:/tmp/cfg.json5
+   docker exec openclaw openclaw config patch --file /tmp/cfg.json5
+   docker exec openclaw openclaw config validate
+   docker restart openclaw
+   ```
+4. **Поставить скилл** в workspace агента и проверить инструменты:
+   ```bash
+   docker cp skills/cognopolis-woodcutter openclaw:/home/node/.openclaw/workspace/skills/
+   docker exec openclaw openclaw skills list          # cognopolis-woodcutter → ✓ ready
+   docker exec openclaw openclaw mcp probe cognopolis # 5 tools, среди них get_goal
+   ```
+5. **Control UI**: `http://127.0.0.1:18789/?token=<ваш OPENCLAW_GATEWAY_TOKEN>`.
+
+Дальше — как в шагах 5–6 выше: поставьте поручение в ратуше (тот же `PUT
+/characters/<CHAR_ID>/assignment`; под-токен внутри контейнера доступен как
+`$COGNOPOLIS_TOKEN`) и разбудите агента — сообщением «поработай лесорубом» в Control
+UI или пультом (`agents.defaults.heartbeat.every: "1m"` в конфиге + `docker restart openclaw`).
+
+### Грабли Docker-пути (проверено)
+
+- **Под-токен — в `mcp.servers.cognopolis.env` конфига**, НЕ в env контейнера: MCP-
+  подпроцесс окружение контейнера не наследует, иначе `get_goal` вернёт `invalid_token`.
+- **Слабая локальная модель блуждает** на навигации (лекция и скилл предупреждают) —
+  берите модель посильнее или облако; медленной локалке поднимайте `timeoutSeconds`.
+- **Плагины отключены** (`plugins.enabled: false`) — меньше «шума» слабой модели и
+  короче контекст; MCP-инструменты это не затрагивает (они в `mcp.servers`).
+- `openclaw gateway status` ругается на `ws://0.0.0.0` — это косметика self-probe;
+  здоровье gateway смотрите по `curl http://127.0.0.1:18789/healthz`.
+
 ## Критерии приёма (проверяете сами)
 
 - [ ] `openclaw mcp probe cognopolis` показывает подключённый сервер с 5 инструментами, среди них `get_goal`.
@@ -117,8 +172,10 @@ curl -X PUT https://kindomklaster.com/characters/<CHAR_ID>/assignment \
 | [`mcp-server/cognopolis_mcp_server.py`](mcp-server/cognopolis_mcp_server.py) | MCP-сервер лесоруба (14.5) + новый tool `get_goal` |
 | [`mcp-server/.env-example`](mcp-server/.env-example), [`requirements.txt`](mcp-server/requirements.txt), [`README.md`](mcp-server/README.md) | токен, зависимости, запуск сервера |
 | [`skills/cognopolis-woodcutter/SKILL.md`](skills/cognopolis-woodcutter/SKILL.md) | скилл-заготовка: единственный кейс «собрать дерево» + правила мира |
-| [`config/openclaw.json5.example`](config/openclaw.json5.example) | как подключить MCP-сервер и включить пульс |
+| [`config/openclaw.json5.example`](config/openclaw.json5.example) | фрагмент конфига для нативного `openclaw` (MCP-сервер + пульс) |
 | [`config/HEARTBEAT.example.md`](config/HEARTBEAT.example.md) | чек-лист дежурного лесоруба для always-on прогона |
+| [`docker/Dockerfile`](docker/Dockerfile) | образ OpenClaw + запечённый MCP-сервер (Python) для Docker-пути |
+| [`config/openclaw.docker.json5.example`](config/openclaw.docker.json5.example) | полный рабочий конфиг для Docker: провайдеры (LM Studio/облако), дефолт-модель, MCP-инструменты, плагины off, пульс |
 
 ## Подводные камни
 
